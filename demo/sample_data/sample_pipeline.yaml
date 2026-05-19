@@ -1,0 +1,153 @@
+# Sample CI/CD Pipeline Configuration
+# This is a realistic pipeline config for testing PipelineFlow analysis
+
+name: web-app-deploy
+version: "1.0"
+
+stages:
+  - name: checkout
+    tool: git
+    config:
+      repo: "https://github.com/example/web-app.git"
+      branch: main
+      depth: 1
+    timeout: 5m
+
+  - name: dependency_install
+    tool: npm
+    config:
+      command: "npm ci --production"
+      cache: true
+      cache_key: "npm-${{ hashFiles('package-lock.json') }}"
+    timeout: 10m
+    depends_on:
+      - checkout
+
+  - name: lint
+    tool: npm
+    config:
+      command: "npm run lint"
+    timeout: 5m
+    depends_on:
+      - dependency_install
+
+  - name: unit_test
+    tool: npm
+    config:
+      command: "npm test -- --coverage"
+      coverage_threshold: 80
+      parallel: true
+      workers: 4
+    timeout: 15m
+    depends_on:
+      - dependency_install
+
+  - name: build
+    tool: docker
+    config:
+      dockerfile: "Dockerfile.prod"
+      registry: "registry.example.com"
+      image_name: "web-app"
+      tags:
+        - "${{ github.sha }}"
+        - latest
+      build_args:
+        NODE_ENV: production
+    timeout: 20m
+    depends_on:
+      - lint
+      - unit_test
+
+  - name: security_scan
+    tool: trivy
+    config:
+      image: "registry.example.com/web-app:${{ github.sha }}"
+      severity: "CRITICAL,HIGH"
+      exit_code: 1
+      ignore_unfixed: false
+    timeout: 10m
+    depends_on:
+      - build
+
+  - name: integration_test
+    tool: docker-compose
+    config:
+      compose_file: "docker-compose.test.yml"
+      services:
+        - app
+        - postgres
+        - redis
+      health_check_retries: 30
+    timeout: 20m
+    depends_on:
+      - security_scan
+
+  - name: staging_deploy
+    tool: kubernetes
+    config:
+      cluster: "staging-cluster"
+      namespace: "staging"
+      manifest: "k8s/staging/"
+      strategy: rolling
+      replicas: 3
+    timeout: 10m
+    depends_on:
+      - integration_test
+
+  - name: smoke_test
+    tool: playwright
+    config:
+      base_url: "https://staging.example.com"
+      tests: "tests/smoke/"
+      browsers:
+        - chromium
+      retries: 2
+    timeout: 10m
+    depends_on:
+      - staging_deploy
+
+  - name: production_deploy
+    tool: kubernetes
+    config:
+      cluster: "prod-cluster"
+      namespace: "production"
+      manifest: "k8s/production/"
+      strategy: canary
+      canary_percentage: 10
+      canary_increment: 10
+      canary_interval: 5m
+    timeout: 30m
+    depends_on:
+      - smoke_test
+    approval_required: true
+
+  - name: post_deploy_verify
+    tool: monitoring
+    config:
+      dashboard: "https://grafana.example.com/d/deploy-monitor"
+      error_rate_threshold: 0.5
+      latency_p99_threshold: 200ms
+      monitoring_window: 10m
+    timeout: 15m
+    depends_on:
+      - production_deploy
+
+environment:
+  variables:
+    CI: "true"
+    NODE_ENV: production
+    DOCKER_BUILDKIT: "1"
+    REGISTRY_USER: "${{ secrets.REGISTRY_USER }}"
+    REGISTRY_PASS: "${{ secrets.REGISTRY_PASS }}"
+    KUBE_CONFIG: "${{ secrets.KUBE_CONFIG }}"
+    DATABASE_URL: "${{ secrets.DATABASE_URL }}"
+    REDIS_URL: "${{ secrets.REDIS_URL }}"
+
+notifications:
+  on_success:
+    - slack: "#deployments"
+    - email: "team@example.com"
+  on_failure:
+    - slack: "#alerts"
+    - email: "team@example.com"
+    - pagerduty: "P1"
